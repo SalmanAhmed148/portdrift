@@ -22,7 +22,7 @@
 - **Two Audit Modes:**
   - **Zero-Config Mode:** Flags unambiguous Docker/UFW policy contradictions (`DRIFT-001`), reachable unauthenticated-by-default services (`DRIFT-002`), and disabled `raw` table protections (`DRIFT-003`).
   - **Declared Intent Mode (`--intent`):** Validates live host exposure against a concise YAML network boundary contract (`examples/portdrift.yaml`).
-- **SIEM-Ready Output (`--json`):** Emits structured JSON findings suitable for Wazuh ingestion or CI/CD checks.
+- **SIEM-Ready Output (`--json` & `--jsonl`):** Emits full JSON reports (`--json`) or newline-delimited JSON events (`--jsonl`, silent when zero findings exist) for Wazuh, ELK, Splunk, Microsoft Sentinel, and QRadar.
 
 ---
 
@@ -41,8 +41,11 @@ sudo .venv/bin/portdrift audit --verify-bind
 # 2. Audit against a declared boundary policy
 sudo .venv/bin/portdrift audit --intent examples/portdrift.yaml
 
-# 3. Emit machine-readable JSON for Wazuh / SIEM ingestion
+# 3. Emit full JSON report
 sudo .venv/bin/portdrift audit --json
+
+# 4. Stream one JSON event per finding for Wazuh / SIEM ingestion (silent if clean)
+sudo .venv/bin/portdrift audit --verify-bind --jsonl >> /var/log/portdrift/portdrift.jsonl
 ```
 
 ---
@@ -50,12 +53,12 @@ sudo .venv/bin/portdrift audit --json
 ## Example Output
 
 ```text
-╭────────────────────────── portdrift v0.1 — Read-Only Exposure Audit ──────────────────────────╮
+╭────────────────────────── portdrift v1.1.0 — Read-Only Exposure Audit ─────────────────────────╮
 │ Host: prod-node-01 | UFW: active (deny) | Docker Backend: iptables                            │
 │ Interfaces: lo (loopback: 127.0.0.1), wlp2s0 (external: 192.168.1.12), docker0 (172.17.0.1)   │
 │ Candidates Evaluated: 31 | Findings: 2                                                        │
 ╰───────────────────────────────────────────────────────────────────────────────────────────────╯
-[CRITICAL] DRIFT-001: Docker NAT bypasses active UFW deny on 16379/tcp (container:redis (redis:alpine))
+[CRITICAL] DRIFT-001: Docker NAT bypasses active UFW deny on 16379/tcp (Redis In-Memory Store)
   Verdict:     CONFIRMED_REACHABLE
   Owner:       container:redis (redis:alpine)
   Bind:        0.0.0.0:16379/tcp (IPv4)
@@ -64,6 +67,42 @@ sudo .venv/bin/portdrift audit --json
     - Restrict container port to loopback: -p 127.0.0.1:16379:6379/tcp
     - Or block external ingress on wlp2s0: sudo iptables -I DOCKER-USER 1 -i wlp2s0 -p tcp -m conntrack --ctorigdstport 16379 -j DROP
 ```
+
+---
+
+## Wazuh & SIEM Integration
+
+`portdrift audit --jsonl` outputs standard NDJSON events (one JSON object per finding line), making it natively compatible with Wazuh and other enterprise SIEMs without needing `jq` on endpoints.
+
+### 1. Schedule Endpoint Audits & Configure Wazuh Agent
+
+Append findings on a schedule (paired with `logrotate` `copytruncate`) and monitor the file in `/var/ossec/etc/ossec.conf`:
+
+```xml
+<localfile>
+  <log_format>json</log_format>
+  <location>/var/log/portdrift/portdrift.jsonl</location>
+</localfile>
+```
+
+### 2. Custom Wazuh Manager Rules (`integrations/wazuh/local_rules.xml`)
+
+Copy `integrations/wazuh/local_rules.xml` into `/var/ossec/etc/rules/local_rules.xml` and restart `wazuh-manager`:
+
+| Rule ID | Alert Level | Trigger Condition | MITRE ATT&CK |
+| :--- | :--- | :--- | :--- |
+| `100510` | `5` | Base rule matching `integration: "portdrift"` | — |
+| `100513` | `14` | `CRITICAL` unauthenticated-by-default service reachable externally | `T1190` |
+| `100512` | `12` | `DRIFT-002` high-risk service exposed on external interface | `T1190` |
+| `100511` | `10` | `DRIFT-001` Docker NAT bypassing active UFW deny policy | `T1562.004` |
+| `100514` | `8` | `DRIFT-INTENT` deviation from declared `portdrift.yaml` policy | — |
+
+### 3. Other SIEM Platforms
+
+- **ELK Stack:** Ingest `/var/log/portdrift/portdrift.jsonl` via Filebeat `filestream` with `ndjson.keys_under_root: true`.
+- **Splunk:** Monitor `/var/log/portdrift/portdrift.jsonl` with `sourcetype = _json`.
+- **Microsoft Sentinel:** Stream via Azure Monitor Agent (AMA) Custom JSON Logs (`DCR`).
+- **IBM QRadar:** Forward over `rsyslog` TCP/TLS to a JSON DSM.
 
 ---
 

@@ -1,3 +1,4 @@
+from datetime import datetime, timezone
 import json
 import os
 import platform
@@ -8,6 +9,7 @@ from rich.console import Console
 from rich.panel import Panel
 from rich.text import Text
 
+from portdrift import __version__
 from portdrift.collectors.docker_net import (
     collect_docker_containers,
     merge_exposure_candidates,
@@ -34,9 +36,11 @@ SEVERITY_COLORS = {
     Severity.INFO: "blue",
 }
 
+
 @app.callback()
 def main() -> None:
     """Read-only Linux packet-path & firewall exposure auditor."""
+
 
 @app.command()
 def audit(
@@ -49,10 +53,18 @@ def audit(
         help="Empirically probe external interface IPs via local TCP connect.",
     ),
     json_output: bool = typer.Option(
-        False, "--json", help="Emit findings as machine-readable JSON."
+        False, "--json", help="Emit full audit summary and findings as formatted JSON."
+    ),
+    jsonl_output: bool = typer.Option(
+        False,
+        "--jsonl",
+        help="Emit one compact JSON event per finding (silent when 0 findings) for Wazuh/SIEM ingestion.",
     ),
 ) -> None:
     """Audit live sockets, NAT DNAT rules, Docker bindings, and host firewall state."""
+    if json_output and jsonl_output:
+        raise typer.BadParameter("Specify either --json or --jsonl, not both.")
+
     is_root = hasattr(os, "geteuid") and os.geteuid() == 0
 
     interfaces = collect_interfaces()
@@ -70,8 +82,29 @@ def audit(
         verify_bind=verify_bind,
     )
 
+    if jsonl_output:
+        if not findings:
+            raise typer.Exit(code=0)
+        ts = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+        host = platform.node()
+        for finding in findings:
+            event = {
+                "integration": "portdrift",
+                "version": __version__,
+                "timestamp": ts,
+                "host": host,
+                "ufw_active": firewall.ufw_active,
+                "ufw_default_incoming": firewall.ufw_default_incoming,
+                "docker_firewall_backend": firewall.docker_firewall_backend,
+                **finding.model_dump(),
+            }
+            typer.echo(json.dumps(event, separators=(",", ":")))
+        raise typer.Exit(code=1)
+
     if json_output:
         payload = {
+            "integration": "portdrift",
+            "version": __version__,
             "host": platform.node(),
             "running_as_root": is_root,
             "ufw_active": firewall.ufw_active,
@@ -100,7 +133,7 @@ def audit(
             f"[bold]Docker Backend:[/bold] {firewall.docker_firewall_backend}\n"
             f"[bold]Interfaces:[/bold] {iface_summary}\n"
             f"[bold]Candidates Evaluated:[/bold] {len(candidates)} | [bold]Findings:[/bold] {len(findings)}",
-            title="portdrift v0.1 — Read-Only Exposure Audit",
+            title=f"portdrift v{__version__} — Read-Only Exposure Audit",
         )
     )
 

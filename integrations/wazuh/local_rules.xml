@@ -1,0 +1,40 @@
+<group name="portdrift,network_exposure,">
+  <rule id="100510" level="5">
+    <decoded_as>json</decoded_as>
+    <field name="integration">^portdrift$</field>
+    <description>portdrift: $(title) on $(bind_address):$(host_port)/$(protocol)</description>
+  </rule>
+
+  <rule id="100513" level="14">
+    <if_sid>100510</if_sid>
+    <field name="severity">^CRITICAL$</field>
+    <description>portdrift CRITICAL: $(title) — $(owner) reachable on $(bind_address):$(host_port)/$(protocol)</description>
+    <mitre>
+      <id>T1190</id>
+    </mitre>
+  </rule>
+
+  <rule id="100511" level="10">
+    <if_sid>100510</if_sid>
+    <field name="rule_id">^DRIFT-001$</field>
+    <description>portdrift: Docker NAT bypasses active UFW deny on $(bind_address):$(host_port)/$(protocol) ($(owner))</description>
+    <mitre>
+      <id>T1562.004</id>
+    </mitre>
+  </rule>
+
+  <rule id="100512" level="12">
+    <if_sid>100510</if_sid>
+    <field name="rule_id">^DRIFT-002$</field>
+    <description>portdrift: Unauthenticated-by-default service reachable on $(bind_address):$(host_port)/$(protocol) ($(owner))</description>
+    <mitre>
+      <id>T1190</id>
+    </mitre>
+  </rule>
+
+  <rule id="100514" level="8">
+    <if_sid>100510</if_sid>
+    <field name="rule_id">^DRIFT-INTENT</field>
+    <description>portdrift: Boundary intent policy drift on $(bind_address):$(host_port)/$(protocol) ($(owner))</description>
+  </rule>
+</group>
