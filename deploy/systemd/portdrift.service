@@ -1,0 +1,16 @@
+[Unit]
+Description=portdrift Read-Only Linux Exposure Drift Audit
+After=network-online.target docker.service ufw.service
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+User=root
+Group=root
+ExecStartPre=/usr/bin/mkdir -p /var/log/portdrift
+ExecStart=/usr/local/bin/portdrift audit --verify-bind --jsonl
+StandardOutput=append:/var/log/portdrift/portdrift.jsonl
+StandardError=journal
+SuccessExitStatus=0 1
+NoNewPrivileges=yes
+ProtectHome=yes

@@ -29,8 +29,23 @@
 
 ## Installation & Quick Start
 
+### Option A: Standalone Linux Binary (Zero Python Dependencies)
+
+Download the prebuilt `portdrift-linux-amd64` executable and verify its checksum from [GitHub Releases](https://github.com/SalmanAhmed148/portdrift/releases):
+
 ```bash
-git clone https://github.com/SalmanAhmed148/portdrift.git
+curl -LO [https://github.com/SalmanAhmed148/portdrift/releases/latest/download/portdrift-linux-amd64](https://github.com/SalmanAhmed148/portdrift/releases/latest/download/portdrift-linux-amd64)
+curl -LO [https://github.com/SalmanAhmed148/portdrift/releases/latest/download/SHA256SUMS.txt](https://github.com/SalmanAhmed148/portdrift/releases/latest/download/SHA256SUMS.txt)
+sha256sum -c SHA256SUMS.txt
+sudo install -m 0755 portdrift-linux-amd64 /usr/local/bin/portdrift
+
+sudo portdrift audit --verify-bind
+```
+
+### Option B: From Source (Python 3.11+)
+
+```bash
+git clone [https://github.com/SalmanAhmed148/portdrift.git](https://github.com/SalmanAhmed148/portdrift.git)
 cd portdrift
 python3 -m venv .venv
 source .venv/bin/activate
@@ -42,42 +57,26 @@ sudo .venv/bin/portdrift audit --verify-bind
 # 2. Audit against a declared boundary policy
 sudo .venv/bin/portdrift audit --intent examples/portdrift.yaml
 
-# 3. Emit full JSON report
-sudo .venv/bin/portdrift audit --json
-
-# 4. Stream NDJSON events for Wazuh / SIEM ingestion (silent if clean)
+# 3. Stream NDJSON events for Wazuh / SIEM ingestion (silent if clean)
 sudo .venv/bin/portdrift audit --verify-bind --jsonl >> /var/log/portdrift/portdrift.jsonl
 ```
 
 ---
 
-## Example Output
+## Automated Deployment (`systemd` + Wazuh + SIEM)
 
-```text
-╭────────────────────────── portdrift v1.2.0 — Read-Only Exposure Audit ─────────────────────────╮
-│ Host: prod-node-01 | UFW: active (deny) | Docker Backend: iptables                            │
-│ Interfaces: lo (loopback: 127.0.0.1), wlp2s0 (external: 192.168.1.12), docker0 (172.17.0.1)   │
-│ Candidates Evaluated: 31 | Findings: 2                                                        │
-╰───────────────────────────────────────────────────────────────────────────────────────────────╯
-[CRITICAL] DRIFT-001: Docker NAT bypasses active UFW deny on 16379/tcp (Redis In-Memory Store)
-  Verdict:     CONFIRMED_REACHABLE
-  Owner:       container:redis (redis:alpine)
-  Bind:        0.0.0.0:16379/tcp (IPv4)
-  Packet Path: wlp2s0 (IPv4) -> nat PREROUTING DNAT (0.0.0.0:16379 -> 172.17.0.2:6379) -> FORWARD chain (bypasses UFW INPUT) [EMPIRICAL PROBE: TCP handshake succeeded]
-  Remediation:
-    - Restrict container port to loopback: -p 127.0.0.1:16379:6379/tcp
-    - Or block external ingress on wlp2s0: sudo iptables -I DOCKER-USER 1 -i wlp2s0 -p tcp -m conntrack --ctorigdstport 16379 -j DROP
+### 1. Install `systemd` Timer & `logrotate`
+
+```bash
+sudo cp deploy/systemd/portdrift.service deploy/systemd/portdrift.timer /etc/systemd/system/
+sudo cp deploy/logrotate/portdrift /etc/logrotate.d/portdrift
+sudo systemctl daemon-reload
+sudo systemctl enable --now portdrift.timer
 ```
 
----
+### 2. Configure Wazuh Agent & Manager Rules
 
-## Wazuh & SIEM Integration
-
-`portdrift audit --jsonl` outputs standard NDJSON events (one JSON object per finding line), making it natively compatible with Wazuh and other enterprise SIEMs without needing `jq` on endpoints.
-
-### 1. Schedule Endpoint Audits & Configure Wazuh Agent
-
-Append findings on a schedule (paired with `logrotate` `copytruncate`) and monitor the file in `/var/ossec/etc/ossec.conf`:
+Monitor `/var/log/portdrift/portdrift.jsonl` inside `/var/ossec/etc/ossec.conf`:
 
 ```xml
 <localfile>
@@ -86,9 +85,7 @@ Append findings on a schedule (paired with `logrotate` `copytruncate`) and monit
 </localfile>
 ```
 
-### 2. Custom Wazuh Manager Rules (`integrations/wazuh/local_rules.xml`)
-
-Copy `integrations/wazuh/local_rules.xml` into `/var/ossec/etc/rules/local_rules.xml` and restart `wazuh-manager`:
+Copy `integrations/wazuh/local_rules.xml` into `/var/ossec/etc/rules/local_rules.xml` on the Wazuh Manager and restart `wazuh-manager`:
 
 | Rule ID | Alert Level | Trigger Condition | MITRE ATT&CK |
 | :--- | :--- | :--- | :--- |
