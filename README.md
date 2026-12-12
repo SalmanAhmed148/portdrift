@@ -29,7 +29,7 @@
 ## Installation & Quick Start
 
 ```bash
-git clone [https://github.com/SalmanQureshi-dev/portdrift.git](https://github.com/SalmanQureshi-dev/portdrift.git)
+git clone [https://github.com/SalmanAhmed148/portdrift.git](https://github.com/SalmanAhmed148/portdrift.git)
 cd portdrift
 python3 -m venv .venv
 source .venv/bin/activate
