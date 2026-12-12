@@ -1,71 +1,77 @@
 import re
 from typing import Optional
 
+from portdrift.collectors.nftables import collect_nftables
 from portdrift.collectors.system import collect_docker_daemon_flags, run_readonly_cmd
-from portdrift.models.schema import FirewallSnapshot
-
-DNAT_RE = re.compile(
-    r"-A PREROUTING\b.*?-p\s+(tcp|udp)\b.*?(?:--dport\s+(\d+)).*?-j DNAT\s+--to-destination\s+([^\s:]+):(\d+)"
-)
+from portdrift.models.schema import FirewallSnapshot, NatDnatRule
 
 
-def _parse_ufw(raw_ufw: str) -> tuple[bool, str, list[str]]:
+def _parse_ufw_status(raw_ufw: str) -> tuple[bool, str, list[str]]:
     active = False
     default_in = "unknown"
     allowed: list[str] = []
 
     for line in raw_ufw.splitlines():
         stripped = line.strip()
-        if stripped.lower().startswith("status:"):
+        if stripped.startswith("Status:"):
             active = "active" in stripped.lower() and "inactive" not in stripped.lower()
-        elif stripped.lower().startswith("default:"):
-            match = re.search(r"(\w+)\s+\(incoming\)", stripped, re.IGNORECASE)
+        elif stripped.startswith("Default:"):
+            match = re.search(r"Default:\s*(\w+)\s*\(incoming\)", stripped, re.IGNORECASE)
             if match:
                 default_in = match.group(1).lower()
-        elif "ALLOW IN" in stripped:
-            port_token = stripped.split()[0].lower()
-            allowed.append(port_token)
+        elif "ALLOW IN" in stripped or re.search(r"\bALLOW\b", stripped):
+            parts = stripped.split()
+            if parts:
+                target = parts[0].lower()
+                if re.match(r"^\d+(?:/(?:tcp|udp))?$", target):
+                    allowed.append(target)
 
     return active, default_in, allowed
 
 
-def _parse_iptables_save(raw_rules: str) -> tuple[list[dict], list[str], bool]:
-    """Extract PREROUTING DNAT rules, DOCKER-USER rules, and raw-table status."""
+def _parse_iptables_save(raw_save: str, ip_version: int) -> tuple[list[str], list[str], list[NatDnatRule]]:
     current_table = ""
-    dnat_rules: list[dict] = []
+    raw_drops: list[str] = []
     docker_user_rules: list[str] = []
-    has_raw_docker_drop = False
+    dnat_rules: list[NatDnatRule] = []
 
-    for line in raw_rules.splitlines():
+    for line in raw_save.splitlines():
         stripped = line.strip()
+        if not stripped or stripped.startswith("#"):
+            continue
         if stripped.startswith("*"):
-            current_table = stripped[1:]
+            current_table = stripped[1:].strip()
             continue
 
-        if current_table == "nat" and stripped.startswith("-A PREROUTING") and "-j DNAT" in stripped:
-            m = DNAT_RE.search(stripped)
-            if m:
-                proto, host_port, dest_ip, dest_port = m.groups()
-                bind_ip = "0.0.0.0"
-                dst_match = re.search(r"-d\s+([0-9a-fA-F.:]+)(?:/\d+)?", stripped)
-                if dst_match:
-                    bind_ip = dst_match.group(1)
-                dnat_rules.append({
-                    "protocol": proto.lower(),
-                    "bind_address": bind_ip,
-                    "host_port": int(host_port),
-                    "container_ip": dest_ip,
-                    "container_port": int(dest_port),
-                    "raw_rule": stripped,
-                })
+        if current_table == "raw" and stripped.startswith("-A PREROUTING") and "-j DROP" in stripped:
+            raw_drops.append(stripped)
 
-        elif current_table == "filter" and stripped.startswith("-A DOCKER-USER"):
+        if current_table == "filter" and stripped.startswith("-A DOCKER-USER"):
             docker_user_rules.append(stripped)
 
-        elif current_table == "raw" and stripped.startswith("-A PREROUTING") and "-j DROP" in stripped:
-            has_raw_docker_drop = True
+        if current_table == "nat" and stripped.startswith("-A PREROUTING") and "--to-destination" in stripped:
+            proto_m = re.search(r"-p\s+(tcp|udp)\b", stripped)
+            dport_m = re.search(r"--dport\s+(\d+)", stripped)
+            in_if_m = re.search(r"-i\s+([^\s]+)", stripped)
+            dst_m = re.search(r"-d\s+([^\s/]+)", stripped)
+            to_m = re.search(
+                r"--to-destination\s+\[?([0-9a-fA-F:.]+)\]?:(\d+)",
+                stripped,
+            )
+            if dport_m and to_m:
+                dnat_rules.append(
+                    NatDnatRule(
+                        protocol=(proto_m.group(1).lower() if proto_m else "tcp"),
+                        ip_version=ip_version,
+                        in_interface=(in_if_m.group(1) if in_if_m else None),
+                        dst_ip=(dst_m.group(1) if dst_m else None),
+                        host_port=int(dport_m.group(1)),
+                        target_ip=to_m.group(1),
+                        target_port=int(to_m.group(2)),
+                    )
+                )
 
-    return dnat_rules, docker_user_rules, has_raw_docker_drop
+    return raw_drops, docker_user_rules, dnat_rules
 
 
 def collect_firewall(
@@ -74,37 +80,47 @@ def collect_firewall(
     raw_ip6tables: Optional[str] = None,
     raw_docker_info: Optional[str] = None,
     daemon_json_path: str = "/etc/docker/daemon.json",
+    raw_nft_json: Optional[str] = None,
 ) -> FirewallSnapshot:
-    """Gather UFW policy and kernel iptables/ip6tables NAT & filter state."""
+    """Collect UFW policy, iptables/ip6tables NAT & DOCKER-USER rules, nftables rules, and Docker flags."""
     ufw_text = raw_ufw if raw_ufw is not None else run_readonly_cmd(["ufw", "status", "verbose"])
-    v4_text = raw_iptables if raw_iptables is not None else run_readonly_cmd(["iptables-save"])
-    v6_text = raw_ip6tables if raw_ip6tables is not None else run_readonly_cmd(["ip6tables-save"])
+    ipt4_text = raw_iptables if raw_iptables is not None else run_readonly_cmd(["iptables-save"])
+    ipt6_text = raw_ip6tables if raw_ip6tables is not None else run_readonly_cmd(["ip6tables-save"])
 
-    ufw_active, ufw_default_in, ufw_allowed = _parse_ufw(ufw_text)
-    dnat_v4, docker_user_v4, has_raw_drop = _parse_iptables_save(v4_text)
-    dnat_v6, docker_user_v6, _ = _parse_iptables_save(v6_text)
+    ufw_active, default_in, allowed = _parse_ufw_status(ufw_text)
+    raw4, du4, dnat4 = _parse_iptables_save(ipt4_text, ip_version=4)
+    raw6, du6, dnat6 = _parse_iptables_save(ipt6_text, ip_version=6)
 
-    for entry in dnat_v4:
-        entry["ip_version"] = 4
-    for entry in dnat_v6:
-        entry["ip_version"] = 6
+    effective_nft = raw_nft_json if raw_nft_json is not None else ("" if raw_iptables is not None else None)
+    nft_drops, nft_dnats = collect_nftables(raw_nft_json=effective_nft)
 
-    daemon_flags = collect_docker_daemon_flags(
+    flags = collect_docker_daemon_flags(
         raw_docker_info=raw_docker_info,
         daemon_json_path=daemon_json_path,
     )
 
-    # Flag raw table bypass if daemon flags disable it OR if DNAT rules exist without raw drop rules
-    raw_bypassed = daemon_flags["raw_table_bypassed"] or (bool(dnat_v4) and not has_raw_drop)
+    raw_bypassed = flags["raw_table_bypassed"]
+    if flags["docker_firewall_backend"] == "iptables" and dnat4 and not raw4:
+        raw_bypassed = True
+
+    combined_dnat = dnat4 + dnat6
+    existing_keys = {(r.protocol, r.ip_version, r.host_port, r.target_ip) for r in combined_dnat}
+    for nd in nft_dnats:
+        if (nd.protocol, nd.ip_version, nd.host_port, nd.target_ip) not in existing_keys:
+            combined_dnat.append(nd)
 
     return FirewallSnapshot(
         ufw_active=ufw_active,
-        ufw_default_incoming=ufw_default_in,
-        ufw_allowed_ports=ufw_allowed,
-        docker_firewall_backend=daemon_flags["docker_firewall_backend"],
-        userland_proxy_enabled=daemon_flags["userland_proxy_enabled"],
+        ufw_default_incoming=default_in,
+        ufw_allowed_ports=allowed,
+        docker_firewall_backend=flags["docker_firewall_backend"],
+        userland_proxy_enabled=flags["userland_proxy_enabled"],
         raw_table_bypassed=raw_bypassed,
-        nat_dnat_rules=dnat_v4 + dnat_v6,
-        docker_user_rules_v4=docker_user_v4,
-        docker_user_rules_v6=docker_user_v6,
+        raw_prerouting_drops_v4=raw4,
+        raw_prerouting_drops_v6=raw6,
+        docker_user_rules_v4=du4,
+        docker_user_rules_v6=du6,
+        nat_dnat_rules=combined_dnat,
+        nft_forward_drop_rules=nft_drops,
+        nft_dnat_rules=nft_dnats,
     )

@@ -32,6 +32,15 @@
     </mitre>
   </rule>
 
+  <rule id="100515" level="11">
+    <if_sid>100510</if_sid>
+    <field name="rule_id">^DRIFT-004$</field>
+    <description>portdrift: Nginx reverse-proxy exposes unauthenticated internal route on $(bind_address):$(host_port) ($(owner))</description>
+    <mitre>
+      <id>T1190</id>
+    </mitre>
+  </rule>
+
   <rule id="100514" level="8">
     <if_sid>100510</if_sid>
     <field name="rule_id">^DRIFT-INTENT</field>

@@ -6,63 +6,40 @@ from portdrift.models.schema import ExposureCandidate, FirewallSnapshot
 
 
 def collect_docker_containers(raw_inspect_json: Optional[str] = None) -> list[dict]:
-    """Return parsed JSON list from `docker inspect` for all running containers."""
+    """Return parsed `docker inspect` metadata for all running containers."""
     if raw_inspect_json is not None:
-        if not raw_inspect_json.strip():
+        raw = raw_inspect_json
+    else:
+        ids_raw = run_readonly_cmd(["docker", "ps", "-q"])
+        container_ids = [cid.strip() for cid in ids_raw.splitlines() if cid.strip()]
+        if not container_ids:
             return []
-        return json.loads(raw_inspect_json)
+        raw = run_readonly_cmd(["docker", "inspect", *container_ids])
 
-    ids_raw = run_readonly_cmd(["docker", "ps", "-q"])
-    container_ids = [cid.strip() for cid in ids_raw.splitlines() if cid.strip()]
-    if not container_ids:
+    if not raw.strip().startswith("["):
         return []
 
-    inspect_raw = run_readonly_cmd(["docker", "inspect", *container_ids])
-    if not inspect_raw.strip().startswith("["):
+    try:
+        data = json.loads(raw)
+        return data if isinstance(data, list) else []
+    except json.JSONDecodeError:
         return []
-    return json.loads(inspect_raw)
 
 
-def _extract_container_ports(containers: list[dict]) -> list[ExposureCandidate]:
-    results: list[ExposureCandidate] = []
-    for c in containers:
-        name = c.get("Name", "").lstrip("/") or c.get("Id", "")[:12]
-        image = c.get("Config", {}).get("Image", "unknown")
-        net_settings = c.get("NetworkSettings", {})
-        ports_map = net_settings.get("Ports") or {}
-
-        # Grab primary container bridge IP if available
-        container_ip: Optional[str] = None
-        for net_data in (net_settings.get("Networks") or {}).values():
-            if net_data.get("IPAddress"):
-                container_ip = net_data["IPAddress"]
-                break
-
-        for port_proto, bindings in ports_map.items():
-            if not bindings:
-                continue
-            c_port_str, _, proto = port_proto.partition("/")
-            c_port = int(c_port_str)
-            proto = proto.lower()
-
-            for b in bindings:
-                host_ip = b.get("HostIp") or "0.0.0.0"
-                host_port = int(b["HostPort"])
-                ip_ver = 6 if ":" in host_ip else 4
-                results.append(
-                    ExposureCandidate(
-                        protocol=proto,
-                        ip_version=ip_ver,
-                        bind_address=host_ip,
-                        host_port=host_port,
-                        container_port=c_port,
-                        container_ip=container_ip,
-                        container_name=name,
-                        container_image=image,
-                        discovered_via=["docker_inspect"],
-                    )
-                )
-    return results
+def _extract_container_ip(container: dict, ip_version: int) -> Optional[str]:
+    networks = container.get("NetworkSettings", {}).get("Networks", {}) or {}
+    for net_cfg in networks.values():
+        if not isinstance(net_cfg, dict):
+            continue
+        if ip_version == 6:
+            v6 = net_cfg.get("GlobalIPv6Address")
+            if v6:
+                return str(v6)
+        else:
+            v4 = net_cfg.get("IPAddress")
+            if v4:
+                return str(v4)
+    return None
 
 
 def merge_exposure_candidates(
@@ -80,36 +57,72 @@ def merge_exposure_candidates(
         merged[_key(sock)] = sock.model_copy(deep=True)
 
     for dnat in firewall.nat_dnat_rules:
+        bind_addr = dnat.dst_ip or ("::" if dnat.ip_version == 6 else "0.0.0.0")
         cand = ExposureCandidate(
-            protocol=dnat["protocol"],
-            ip_version=dnat["ip_version"],
-            bind_address=dnat["bind_address"],
-            host_port=dnat["host_port"],
-            container_port=dnat["container_port"],
-            container_ip=dnat["container_ip"],
+            protocol=dnat.protocol,
+            ip_version=dnat.ip_version,
+            bind_address=bind_addr,
+            host_port=dnat.host_port,
+            container_port=dnat.target_port,
+            container_ip=dnat.target_ip,
             discovered_via=["nat_dnat"],
         )
-        k = _key(cand)
-        if k in merged:
-            existing = merged[k]
-            existing.container_port = cand.container_port
-            existing.container_ip = cand.container_ip
+        key = _key(cand)
+        if key in merged:
+            existing = merged[key]
             if "nat_dnat" not in existing.discovered_via:
                 existing.discovered_via.append("nat_dnat")
+            if not existing.container_port and cand.container_port:
+                existing.container_port = cand.container_port
+            if not existing.container_ip and cand.container_ip:
+                existing.container_ip = cand.container_ip
         else:
-            merged[k] = cand
+            merged[key] = cand
 
-    for dc in _extract_container_ports(containers):
-        k = _key(dc)
-        if k in merged:
-            existing = merged[k]
-            existing.container_port = dc.container_port
-            existing.container_ip = existing.container_ip or dc.container_ip
-            existing.container_name = dc.container_name
-            existing.container_image = dc.container_image
-            if "docker_inspect" not in existing.discovered_via:
-                existing.discovered_via.append("docker_inspect")
-        else:
-            merged[k] = dc
+    for container in containers:
+        cname = str(container.get("Name", "")).lstrip("/") or container.get("Id", "unknown")[:12]
+        image = str(container.get("Config", {}).get("Image", "unknown"))
+        ports_map = container.get("NetworkSettings", {}).get("Ports", {}) or {}
 
-    return sorted(merged.values(), key=lambda x: (x.host_port, x.ip_version, x.protocol))
+        for port_proto, bindings in ports_map.items():
+            if not bindings or "/" not in port_proto:
+                continue
+            c_port_str, proto_raw = port_proto.split("/", 1)
+            if not c_port_str.isdigit():
+                continue
+            c_port = int(c_port_str)
+            proto = proto_raw.lower()
+
+            for binding in bindings:
+                host_port_str = str(binding.get("HostPort", ""))
+                if not host_port_str.isdigit():
+                    continue
+                host_port = int(host_port_str)
+                host_ip = str(binding.get("HostIp") or "0.0.0.0")
+                ip_ver = 6 if ":" in host_ip else 4
+                c_ip = _extract_container_ip(container, ip_ver)
+
+                key = (proto, ip_ver, host_ip, host_port)
+                if key in merged:
+                    existing = merged[key]
+                    existing.container_name = cname
+                    existing.container_image = image
+                    existing.container_port = c_port
+                    if c_ip:
+                        existing.container_ip = c_ip
+                    if "docker_inspect" not in existing.discovered_via:
+                        existing.discovered_via.append("docker_inspect")
+                else:
+                    merged[key] = ExposureCandidate(
+                        protocol=proto,
+                        ip_version=ip_ver,
+                        bind_address=host_ip,
+                        host_port=host_port,
+                        container_name=cname,
+                        container_image=image,
+                        container_ip=c_ip,
+                        container_port=c_port,
+                        discovered_via=["docker_inspect"],
+                    )
+
+    return list(merged.values())

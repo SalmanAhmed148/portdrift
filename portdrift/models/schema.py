@@ -10,21 +10,19 @@ class InterfaceRole(str, Enum):
     EXTERNAL = "external"
 
 
-class Verdict(str, Enum):
-    INTERNAL_ONLY = "INTERNAL_ONLY"
-    VPN_ONLY = "VPN_ONLY"
-    BLOCKED_BY_HOST_FIREWALL = "BLOCKED_BY_HOST_FIREWALL"
-    EXTERNALLY_REACHABLE = "EXTERNALLY_REACHABLE"
-    CONFIRMED_REACHABLE = "CONFIRMED_REACHABLE"
-    PROBE_INCONCLUSIVE = "PROBE_INCONCLUSIVE"
-
-
 class Severity(str, Enum):
-    INFO = "INFO"
-    LOW = "LOW"
-    MEDIUM = "MEDIUM"
-    HIGH = "HIGH"
     CRITICAL = "CRITICAL"
+    HIGH = "HIGH"
+    MEDIUM = "MEDIUM"
+    LOW = "LOW"
+    INFO = "INFO"
+
+
+class Verdict(str, Enum):
+    CONFIRMED_REACHABLE = "CONFIRMED_REACHABLE"
+    EXTERNALLY_REACHABLE = "EXTERNALLY_REACHABLE"
+    BLOCKED_BY_HOST_FIREWALL = "BLOCKED_BY_HOST_FIREWALL"
+    PROBE_INCONCLUSIVE = "PROBE_INCONCLUSIVE"
 
 
 class NetworkInterface(BaseModel):
@@ -34,30 +32,75 @@ class NetworkInterface(BaseModel):
     ipv6_addresses: list[str] = Field(default_factory=list)
 
 
-class ExposureCandidate(BaseModel):
-    protocol: str  # "tcp" | "udp"
-    ip_version: int  # 4 | 6
+class SocketEntry(BaseModel):
+    protocol: str
+    ip_version: int
     bind_address: str
-    host_port: int
-    container_port: Optional[int] = None
-    container_ip: Optional[str] = None
-    container_name: Optional[str] = None
-    container_image: Optional[str] = None
+    port: int
     process_name: Optional[str] = None
     pid: Optional[int] = None
-    discovered_via: list[str] = Field(default_factory=list)  # ["ss", "nat_dnat", "docker_inspect"]
+
+
+class NatDnatRule(BaseModel):
+    protocol: str
+    ip_version: int
+    in_interface: Optional[str] = None
+    dst_ip: Optional[str] = None
+    host_port: int
+    target_ip: str
+    target_port: int
 
 
 class FirewallSnapshot(BaseModel):
     ufw_active: bool = False
-    ufw_default_incoming: str = "unknown"  # "deny" | "reject" | "allow" | "unknown"
-    ufw_allowed_ports: list[str] = Field(default_factory=list)  # e.g. ["22/tcp", "443/tcp"]
-    docker_firewall_backend: str = "iptables"  # "iptables" | "nftables" | "none"
+    ufw_default_incoming: str = "unknown"
+    ufw_allowed_ports: list[str] = Field(default_factory=list)
+    docker_firewall_backend: str = "iptables"
     userland_proxy_enabled: bool = True
     raw_table_bypassed: bool = False
-    nat_dnat_rules: list[dict] = Field(default_factory=list)
+    raw_prerouting_drops_v4: list[str] = Field(default_factory=list)
+    raw_prerouting_drops_v6: list[str] = Field(default_factory=list)
     docker_user_rules_v4: list[str] = Field(default_factory=list)
     docker_user_rules_v6: list[str] = Field(default_factory=list)
+    nat_dnat_rules: list[NatDnatRule] = Field(default_factory=list)
+    nft_forward_drop_rules: list[dict] = Field(default_factory=list)
+    nft_dnat_rules: list[NatDnatRule] = Field(default_factory=list)
+
+
+class ContainerBinding(BaseModel):
+    container_id: str
+    container_name: str
+    image: str
+    protocol: str
+    host_ip: str
+    host_port: int
+    container_port: int
+    container_ip: Optional[str] = None
+
+
+class ExposureCandidate(BaseModel):
+    protocol: str
+    ip_version: int
+    bind_address: str
+    host_port: int
+    process_name: Optional[str] = None
+    pid: Optional[int] = None
+    container_name: Optional[str] = None
+    container_image: Optional[str] = None
+    container_ip: Optional[str] = None
+    container_port: Optional[int] = None
+    discovered_via: list[str] = Field(default_factory=list)
+
+
+class NginxRouteExposure(BaseModel):
+    server_name: str
+    listen_port: int
+    ip_version: int
+    bind_address: str
+    location_uri: str
+    upstream_target: str
+    upstream_port: Optional[int] = None
+    reason: str
 
 
 class DriftFinding(BaseModel):
@@ -71,4 +114,4 @@ class DriftFinding(BaseModel):
     host_port: int
     owner: str
     packet_path: str
-    remediation: list[str]
+    remediation: list[str] = Field(default_factory=list)

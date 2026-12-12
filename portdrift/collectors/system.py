@@ -16,6 +16,7 @@ ALLOWED_BINARIES = frozenset({
     "nft",
     "docker",
     "systemctl",
+    "nginx",
 })
 
 
@@ -151,7 +152,8 @@ def collect_docker_daemon_flags(
     if os.environ.get("DOCKER_INSECURE_NO_IPTABLES_RAW") == "1":
         flags["raw_table_bypassed"] = True
     else:
-        svc_env = run_readonly_cmd(["systemctl", "show", "docker", "--property=Environment"])
+        svc_env = run_readonly_cmd(["systemctl",
+    "nginx", "show", "docker", "--property=Environment"])
         if "DOCKER_INSECURE_NO_IPTABLES_RAW=1" in svc_env:
             flags["raw_table_bypassed"] = True
 

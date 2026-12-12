@@ -15,6 +15,7 @@ from portdrift.collectors.docker_net import (
     merge_exposure_candidates,
 )
 from portdrift.collectors.firewall import collect_firewall
+from portdrift.collectors.nginx import collect_nginx_routes
 from portdrift.collectors.sockets import collect_sockets
 from portdrift.collectors.system import collect_interfaces
 from portdrift.engine.correlator import analyze_exposure
@@ -52,6 +53,11 @@ def audit(
         "--verify-bind",
         help="Empirically probe external interface IPs via local TCP connect.",
     ),
+    skip_nginx: bool = typer.Option(
+        False,
+        "--skip-nginx",
+        help="Skip L7 Nginx reverse-proxy route auditing (`nginx -T`).",
+    ),
     json_output: bool = typer.Option(
         False, "--json", help="Emit full audit summary and findings as formatted JSON."
     ),
@@ -61,7 +67,7 @@ def audit(
         help="Emit one compact JSON event per finding (silent when 0 findings) for Wazuh/SIEM ingestion.",
     ),
 ) -> None:
-    """Audit live sockets, NAT DNAT rules, Docker bindings, and host firewall state."""
+    """Audit live sockets, NAT DNAT rules, Docker bindings, host firewall state, and Nginx routes."""
     if json_output and jsonl_output:
         raise typer.BadParameter("Specify either --json or --jsonl, not both.")
 
@@ -72,6 +78,7 @@ def audit(
     firewall = collect_firewall()
     containers = collect_docker_containers()
     candidates = merge_exposure_candidates(sockets, firewall, containers)
+    nginx_routes = [] if skip_nginx else collect_nginx_routes()
     policy = load_intent_policy(intent)
 
     findings = analyze_exposure(
@@ -80,6 +87,7 @@ def audit(
         interfaces=interfaces,
         intent=policy,
         verify_bind=verify_bind,
+        nginx_routes=nginx_routes,
     )
 
     if jsonl_output:
@@ -119,7 +127,7 @@ def audit(
 
     if not is_root:
         console.print(
-            "[yellow]Warning: Running without sudo — UFW and iptables-save rules may be unreadable.[/yellow]"
+            "[yellow]Warning: Running without sudo — UFW, firewall tables, and nginx -T may be unreadable.[/yellow]"
         )
 
     iface_summary = ", ".join(

@@ -11,6 +11,7 @@ from portdrift.models.schema import (
     FirewallSnapshot,
     InterfaceRole,
     NetworkInterface,
+    NginxRouteExposure,
     Severity,
     Verdict,
 )
@@ -66,12 +67,56 @@ def _active_external_interfaces(
     return with_ip if with_ip else external_ifaces
 
 
+def _nftables_blocks_port(
+    candidate: ExposureCandidate,
+    firewall: FirewallSnapshot,
+    external_ifaces: list[NetworkInterface],
+) -> bool:
+    """Check whether any non-Docker nftables forward filter base chain drops this traffic."""
+    if not firewall.nft_forward_drop_rules:
+        return False
+
+    active_ext = _active_external_interfaces(external_ifaces, candidate.ip_version)
+    ext_names = {i.name for i in active_ext}
+    target_ports = {candidate.host_port}
+    if candidate.container_port:
+        target_ports.add(candidate.container_port)
+
+    allowed_families = {"inet", "ip" if candidate.ip_version == 4 else "ip6"}
+
+    for rule in firewall.nft_forward_drop_rules:
+        if rule.get("family") not in allowed_families:
+            continue
+        protos = rule.get("protocols") or []
+        if protos and candidate.protocol not in protos:
+            continue
+        iifnames = rule.get("iifnames") or []
+        if iifnames and ext_names and not ext_names.intersection(iifnames):
+            continue
+
+        ct_ports = rule.get("ct_orig_dports") or []
+        dports = rule.get("dports") or []
+        if ct_ports:
+            if candidate.host_port in ct_ports:
+                return True
+        elif dports:
+            if target_ports.intersection(dports):
+                return True
+        else:
+            return True
+
+    return False
+
+
 def _docker_user_blocks_port(
     candidate: ExposureCandidate,
     firewall: FirewallSnapshot,
     external_ifaces: list[NetworkInterface],
 ) -> bool:
-    """Check whether DOCKER-USER explicitly drops external ingress to this port."""
+    """Check whether DOCKER-USER (iptables) or an inet forward chain (nftables) drops ingress."""
+    if firewall.docker_firewall_backend == "nftables":
+        return _nftables_blocks_port(candidate, firewall, external_ifaces)
+
     if firewall.docker_firewall_backend != "iptables":
         return False
 
@@ -209,18 +254,20 @@ def _build_remediation(
         fixes.append(
             f"Restrict container port to loopback: -p {local_bind}:{candidate.host_port}:{c_port}/{candidate.protocol}"
         )
+        active_ext = _active_external_interfaces(external_ifaces, candidate.ip_version)
+        target_ifaces = active_ext if active_ext else [NetworkInterface(name="eth0", role=InterfaceRole.EXTERNAL)]
+
         if firewall.docker_firewall_backend == "iptables":
             ipt_bin = "ip6tables" if candidate.ip_version == 6 else "iptables"
-            active_ext = _active_external_interfaces(external_ifaces, candidate.ip_version)
-            target_ifaces = active_ext if active_ext else [NetworkInterface(name="eth0", role=InterfaceRole.EXTERNAL)]
             for iface in target_ifaces:
                 fixes.append(
                     f"Or block external ingress on {iface.name}: sudo {ipt_bin} -I DOCKER-USER 1 -i {iface.name} -p {candidate.protocol} -m conntrack --ctorigdstport {candidate.host_port} -j DROP"
                 )
         elif firewall.docker_firewall_backend == "nftables":
-            fixes.append(
-                "Docker nftables backend active (no DOCKER-USER chain); bind container port to 127.0.0.1 or add a drop rule in `ip docker-bridges`."
-            )
+            for iface in target_ifaces:
+                fixes.append(
+                    f"Or block external ingress on {iface.name} via nftables: sudo nft add table inet portdrift-guard && sudo nft 'add chain inet portdrift-guard forward {{ type filter hook forward priority filter - 1; policy accept; }}' && sudo nft add rule inet portdrift-guard forward iifname \"{iface.name}\" meta l4proto {candidate.protocol} ct original proto-dst {candidate.host_port} drop"
+                )
     else:
         if firewall.ufw_active:
             fixes.append(
@@ -240,8 +287,9 @@ def analyze_exposure(
     interfaces: list[NetworkInterface],
     intent: Optional[IntentPolicy] = None,
     verify_bind: bool = False,
+    nginx_routes: Optional[list[NginxRouteExposure]] = None,
 ) -> list[DriftFinding]:
-    """Correlate sockets, NAT rules, containers, and firewall policy into DriftFinding verdicts."""
+    """Correlate sockets, NAT rules, containers, firewall policy, and Nginx routes into DriftFinding verdicts."""
     findings: list[DriftFinding] = []
     external_ifaces = [i for i in interfaces if i.role == InterfaceRole.EXTERNAL]
     vpn_ifaces = [i for i in interfaces if i.role == InterfaceRole.VPN]
@@ -304,8 +352,13 @@ def analyze_exposure(
         )
 
         if is_docker:
+            dnat_engine = (
+                "nftables docker-bridges DNAT"
+                if firewall.docker_firewall_backend == "nftables"
+                else "nat PREROUTING DNAT"
+            )
             packet_path = (
-                f"{ext_label} (IPv{cand.ip_version}) -> nat PREROUTING DNAT "
+                f"{ext_label} (IPv{cand.ip_version}) -> {dnat_engine} "
                 f"({cand.bind_address}:{cand.host_port} -> {cand.container_ip or 'container'}:{cand.container_port or cand.host_port}) "
                 f"-> FORWARD chain (bypasses UFW INPUT)"
             )
@@ -421,6 +474,36 @@ def analyze_exposure(
                     remediation=_build_remediation(cand, firewall, external_ifaces, vpn_ifaces),
                 )
             )
+
+    for route in nginx_routes or []:
+        upstream_sig = lookup_signature(route.upstream_port, "tcp") if route.upstream_port else None
+        is_crit = bool(
+            (upstream_sig and upstream_sig.severity == Severity.CRITICAL)
+            or any(route.location_uri.lower().startswith(p) for p in ("/admin", "/mcp", "/ollama"))
+        )
+        sev = Severity.CRITICAL if is_crit else Severity.HIGH
+        active_ext = _active_external_interfaces(external_ifaces, route.ip_version)
+        ext_label = ", ".join(i.name for i in active_ext) or "external-ifaces"
+        findings.append(
+            DriftFinding(
+                rule_id="DRIFT-004",
+                severity=sev,
+                verdict=Verdict.EXTERNALLY_REACHABLE,
+                title=f"Nginx exposes unauthenticated route {route.location_uri} -> {route.upstream_target}",
+                protocol="tcp",
+                ip_version=route.ip_version,
+                bind_address=route.bind_address,
+                host_port=route.listen_port,
+                owner=f"nginx (server_name: {route.server_name})",
+                packet_path=(
+                    f"{ext_label} -> nginx ({route.bind_address}:{route.listen_port}) "
+                    f"-> location {route.location_uri} -> proxy_pass {route.upstream_target} ({route.reason})"
+                ),
+                remediation=[
+                    f"Restrict `location {route.location_uri}` in Nginx with IP allowlisting (`allow 10.0.0.0/8; deny all;`) or authentication (`auth_basic` / `auth_request`), then run `sudo nginx -t && sudo systemctl reload nginx`."
+                ],
+            )
+        )
 
     severity_rank = {
         Severity.CRITICAL: 0,
