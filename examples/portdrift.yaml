@@ -1,0 +1,23 @@
+version: 1
+host_policy:
+  expected_firewall: active
+  default_inbound: deny
+
+allowed_public_ports:
+  - port: 22
+    proto: tcp
+    note: "SSH administrative access"
+  - port: 80
+    proto: tcp
+    process: nginx
+    note: "HTTP redirect"
+  - port: 443
+    proto: tcp
+    process: nginx
+    note: "HTTPS reverse proxy"
+
+internal_only_ports:
+  - 6379   # Redis
+  - 9200   # Elasticsearch / OpenSearch
+  - 11434  # Ollama API
+  - 5432   # PostgreSQL
